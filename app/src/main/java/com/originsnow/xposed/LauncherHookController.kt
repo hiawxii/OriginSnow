@@ -218,8 +218,6 @@ class LauncherHookController(
 
         val snowView = SnowOverlayView(activity, config).apply {
             tag = OVERLAY_VIEW_TAG
-            clipChildren = false
-            clipToPadding = false
             isClickable = false
             isFocusable = false
             isFocusableInTouchMode = false
