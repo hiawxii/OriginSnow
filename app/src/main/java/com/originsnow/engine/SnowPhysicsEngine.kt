@@ -16,20 +16,12 @@ import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-/**
- * High-performance snow particle and per-shelf heightMap accumulator tuned for OriginOS 7
- * (1260x2800 LTPO AMOLED up to 144 Hz).
- *
- * Strictly zero object allocations inside step() and draw():
- * - Falling and burst particles live in pre-allocated primitive FloatArray / IntArray / BooleanArray pools.
- * - Per-shelf heightMaps, smoothing buffers, Paths, and RectFs are allocated only during shelf refresh.
- */
 class SnowPhysicsEngine(
     private val density: Float,
     initialConfig: SnowConfig
 ) {
     private class ShelfRuntime(
-        val viewIdHash: Int,
+        var viewIdHash: Int,
         var viewRef: WeakReference<View>,
         var type: ShelfType,
         var debugLabel: String,
@@ -46,9 +38,14 @@ class SnowPhysicsEngine(
         var heightMap: FloatArray,
         var smoothScratch: FloatArray,
         var binCount: Int,
+        val seedPhase: Float,
         var visibilityAlpha: Float = 1f,
         var hasSnow: Boolean = false,
         var peakHeightPx: Float = 0f,
+        var regrowProgress: Float = 1f,
+        var bonusHeightPx: Float = 0f,
+        var missedScans: Int = 0,
+        var matchedThisScan: Boolean = false,
         val capPath: Path = Path(),
         val highlightPath: Path = Path(),
         val shadowPath: Path = Path()
@@ -59,15 +56,12 @@ class SnowPhysicsEngine(
     private var viewportH = 0f
     private var elapsedSec = 0f
 
-    // Wind & sensor state
     private var tiltNormalizedX = 0f
     private var swipeWindPxPerSec = 0f
     private var effectiveWindPxPerSec = 0f
 
-    // Fast allocation-free XorShift32 PRNG
     private var rngState: Int = 0x5A17C93B
 
-    // Pre-allocated particle pools (ambient falling flakes + burst/shed/overflow flakes)
     private val pActive = BooleanArray(MAX_PARTICLES)
     private val pAmbient = BooleanArray(MAX_PARTICLES)
     private val pX = FloatArray(MAX_PARTICLES)
@@ -82,12 +76,16 @@ class SnowPhysicsEngine(
     private val pLife = FloatArray(MAX_PARTICLES)
     private var burstCursor = MAX_AMBIENT_PARTICLES
 
-    // Active runtime shelves (iterated by index to avoid iterator allocations)
+    // Pre-allocated curve sample buffers (zero allocation inside drawSnowCaps)
+    private val sampleX = FloatArray(CURVE_SAMPLES)
+    private val sampleBotY = FloatArray(CURVE_SAMPLES)
+    private val sampleTopY = FloatArray(CURVE_SAMPLES)
+    private val sampleH = FloatArray(CURVE_SAMPLES)
+
     private val shelves = ArrayList<ShelfRuntime>(40)
     private val reusableLoc = IntArray(2)
     private val debugLabelBgRect = RectF()
 
-    // Paints tuned for OriginOS 7 Liquid Glass / Light-and-Shadow aesthetic
     private val flakeHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
         color = Color.rgb(228, 240, 255)
@@ -100,23 +98,22 @@ class SnowPhysicsEngine(
 
     private val capShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.argb(46, 150, 178, 212)
+        color = Color.argb(44, 145, 174, 210)
     }
 
     private val capBodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.argb(226, 245, 250, 255)
+        color = Color.argb(236, 246, 251, 255)
     }
 
     private val capHighlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
-        strokeWidth = (1.35f * density).coerceAtLeast(1.5f)
-        color = Color.argb(242, 255, 255, 255)
+        strokeWidth = (1.15f * density).coerceAtLeast(1.2f)
+        color = Color.argb(235, 255, 255, 255)
     }
 
-    // Debug overlay paints
     private val debugBoxFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
     }
@@ -157,7 +154,13 @@ class SnowPhysicsEngine(
     }
 
     fun updateConfig(newConfig: SnowConfig) {
+        val turnedAlwaysOn = !config.alwaysOnCaps && newConfig.alwaysOnCaps
         config = newConfig
+        if (turnedAlwaysOn) {
+            for (i in 0 until shelves.size) {
+                shelves[i].regrowProgress = 1f
+            }
+        }
         syncAmbientPoolCount(randomizeY = false)
     }
 
@@ -172,7 +175,7 @@ class SnowPhysicsEngine(
             .coerceIn(-760f * density, 760f * density)
 
         val absVel = abs(velPxPerSec)
-        if (absVel > 650f) {
+        if (absVel > 650f && config.snowCapsEnabled) {
             val shedRatio = ((absVel - 650f) / 3600f).coerceIn(0.03f, 0.24f)
             val directionSign = if (velPxPerSec >= 0f) 1f else -1f
             shedShelvesFromWind(shedRatio, directionSign * min(absVel * 0.14f, 220f * density))
@@ -180,6 +183,7 @@ class SnowPhysicsEngine(
     }
 
     fun handleTapAt(localX: Float, localY: Float, isLongPress: Boolean) {
+        if (!config.snowCapsEnabled) return
         val tapMarginY = (config.capMaxHeightDp + 14f) * density
         val tapMarginX = 10f * density
 
@@ -189,7 +193,8 @@ class SnowPhysicsEngine(
             val hitX = localX >= s.landingLeft - tapMarginX && localX <= s.landingRight + tapMarginX
             val hitY = localY >= s.landingY - tapMarginY && localY <= s.screenRect.bottom + 8f * density
             if (hitX && hitY) {
-                if (s.hasSnow) {
+                val activeCap = if (config.alwaysOnCaps) s.regrowProgress > 0.2f else s.hasSnow
+                if (activeCap) {
                     burstShelf(s, impulseScale = if (isLongPress) 1.55f else 1.0f)
                 }
                 return
@@ -198,9 +203,11 @@ class SnowPhysicsEngine(
     }
 
     fun burstAllShelves() {
+        if (!config.snowCapsEnabled) return
         for (i in 0 until shelves.size) {
             val s = shelves[i]
-            if (s.hasSnow) {
+            val activeCap = if (config.alwaysOnCaps) s.regrowProgress > 0.2f else s.hasSnow
+            if (activeCap) {
                 burstShelf(s, impulseScale = 1.35f)
             }
         }
@@ -214,24 +221,27 @@ class SnowPhysicsEngine(
             }
             s.hasSnow = false
             s.peakHeightPx = 0f
+            s.bonusHeightPx = 0f
+            if (config.alwaysOnCaps) {
+                s.regrowProgress = 0f
+            }
         }
         for (i in MAX_AMBIENT_PARTICLES until MAX_PARTICLES) {
             pActive[i] = false
         }
     }
 
-    /**
-     * Merges freshly scanned shelves while preserving accumulated heightMaps by view identity hash.
-     */
     fun updateDetectedShelves(detected: List<DetectedShelf>, overlayScreenX: Float, overlayScreenY: Float) {
         val oldByHash = HashMap<Int, ShelfRuntime>(shelves.size * 2 + 1)
         for (i in 0 until shelves.size) {
             val old = shelves[i]
+            old.matchedThisScan = false
             oldByHash[old.viewIdHash] = old
         }
 
         val cellStepPx = (3.5f * density).coerceIn(3f, 14f)
-        val nextList = ArrayList<ShelfRuntime>(detected.size)
+        val matchTol = 12f * density
+        val nextList = ArrayList<ShelfRuntime>(detected.size + 8)
 
         for (i in 0 until detected.size) {
             val d = detected[i]
@@ -241,8 +251,29 @@ class SnowPhysicsEngine(
             val width = (localRight - localLeft).coerceAtLeast(16f)
             val neededBins = (width / cellStepPx).toInt().coerceIn(4, 160)
 
-            val prev = oldByHash[d.viewIdHash]
+            var prev = oldByHash[d.viewIdHash]
+            if (prev != null && prev.matchedThisScan) {
+                prev = null
+            }
+            // Spatial fallback: preserve snow state if launcher recycled a View at the same slot
+            if (prev == null) {
+                for (j in 0 until shelves.size) {
+                    val cand = shelves[j]
+                    if (cand.matchedThisScan) continue
+                    if (cand.type == d.type &&
+                        abs(cand.landingLeft - localLeft) <= matchTol &&
+                        abs(cand.landingY - localLandingY) <= matchTol
+                    ) {
+                        prev = cand
+                        break
+                    }
+                }
+            }
+
             if (prev != null) {
+                prev.matchedThisScan = true
+                prev.missedScans = 0
+                prev.viewIdHash = d.viewIdHash
                 prev.viewRef = d.viewRef
                 prev.type = d.type
                 prev.debugLabel = d.debugLabel
@@ -269,6 +300,7 @@ class SnowPhysicsEngine(
                 }
                 nextList.add(prev)
             } else {
+                val seed = ((d.viewIdHash and 0xFF) / 255f) * 6.2831853f
                 nextList.add(
                     ShelfRuntime(
                         viewIdHash = d.viewIdHash,
@@ -293,9 +325,21 @@ class SnowPhysicsEngine(
                         heightMap = FloatArray(neededBins),
                         smoothScratch = FloatArray(neededBins),
                         binCount = neededBins,
-                        visibilityAlpha = if (d.suppressed) 0f else 1f
+                        seedPhase = seed,
+                        visibilityAlpha = if (d.suppressed) 0f else 1f,
+                        regrowProgress = 1f
                     )
                 )
+            }
+        }
+
+        for (i in 0 until shelves.size) {
+            val old = shelves[i]
+            if (old.matchedThisScan) continue
+            val v = old.viewRef.get()
+            if (v != null && v.isAttachedToWindow && v.visibility == View.VISIBLE && old.missedScans < 3) {
+                old.missedScans++
+                nextList.add(old)
             }
         }
 
@@ -303,17 +347,12 @@ class SnowPhysicsEngine(
         shelves.addAll(nextList)
     }
 
-    /**
-     * Advances simulation by dt seconds with zero object allocation.
-     */
     fun step(dt: Float, overlayScreenX: Float, overlayScreenY: Float) {
         if (viewportW <= 0f || viewportH <= 0f) return
         elapsedSec += dt
 
-        // 1. Live scroll & Fluid Motion animation tracking via getLocationOnScreen()
         syncLiveShelfPositions(overlayScreenX, overlayScreenY, dt)
 
-        // 2. Compute net horizontal wind (gentle breeze + tilt drift + decaying swipe impulse)
         val breeze = (
             sin((elapsedSec * 0.42f).toDouble()).toFloat() * 0.65f +
                 sin((elapsedSec * 1.13f + 1.4f).toDouble()).toFloat() * 0.35f
@@ -321,32 +360,22 @@ class SnowPhysicsEngine(
         val tiltWind = tiltNormalizedX * 68f * density * (0.4f + 0.6f * config.windStrength)
         effectiveWindPxPerSec = breeze + tiltWind + swipeWindPxPerSec
 
-        // Exponential decay of swipe wind
         val swipeDecay = (1f - dt * 3.8f).coerceAtLeast(0f)
         swipeWindPxPerSec *= swipeDecay
         if (abs(swipeWindPxPerSec) < 1.5f) swipeWindPxPerSec = 0f
 
-        // 3. Step shelf heightMaps (neighbor smoothing, corner overflow, melting)
-        stepShelves(dt)
-
-        // 4. Step falling and burst particles + shelf landing collision
+        if (config.snowCapsEnabled) {
+            stepShelves(dt)
+        }
         stepParticles(dt)
     }
 
-    /**
-     * Renders snow caps, layered falling flakes, and optional Debug Mode overlays.
-     * Strictly zero allocations inside this method.
-     */
     fun draw(canvas: Canvas) {
         if (viewportW <= 0f || viewportH <= 0f) return
-
-        // 1. Draw rounded Liquid-Glass-friendly snow caps on active shelves
-        drawSnowCaps(canvas)
-
-        // 2. Draw falling and burst snow particles
+        if (config.snowCapsEnabled) {
+            drawSnowCaps(canvas)
+        }
         drawParticles(canvas)
-
-        // 3. Optional Debug Mode overlay
         if (config.debugMode) {
             drawDebugOverlay(canvas)
         }
@@ -371,11 +400,12 @@ class SnowPhysicsEngine(
                     s.landingRight = s.landingLeft + s.landingWidth
                     s.landingY = newViewTop + s.localOffsetTop
                 }
-                s.suppressed = checkAnims && isViewCurrentlyAnimatingOrFaded(view)
+                val offScreen = s.landingRight <= 0f || s.landingLeft >= viewportW
+                s.suppressed = offScreen || (checkAnims && isViewCurrentlyAnimatingOrFaded(view))
             }
 
             val targetAlpha = if (s.suppressed) 0f else 1f
-            val rate = if (targetAlpha < s.visibilityAlpha) 11f else 5.5f
+            val rate = if (targetAlpha < s.visibilityAlpha) 10f else 5.5f
             s.visibilityAlpha += (targetAlpha - s.visibilityAlpha) * (dt * rate).coerceAtMost(1f)
             if (s.visibilityAlpha < 0.01f && targetAlpha == 0f) s.visibilityAlpha = 0f
             if (s.visibilityAlpha > 0.99f && targetAlpha == 1f) s.visibilityAlpha = 1f
@@ -386,9 +416,9 @@ class SnowPhysicsEngine(
         var cur: View? = view
         var hops = 0
         while (cur != null && hops < 4) {
-            if (abs(cur.scaleX - 1f) > 0.035f ||
-                abs(cur.scaleY - 1f) > 0.035f ||
-                cur.alpha < 0.90f
+            if (abs(cur.scaleX - 1f) > 0.14f ||
+                abs(cur.scaleY - 1f) > 0.14f ||
+                cur.alpha < 0.65f
             ) {
                 return true
             }
@@ -399,9 +429,23 @@ class SnowPhysicsEngine(
     }
 
     private fun stepShelves(dt: Float) {
+        if (config.alwaysOnCaps) {
+            for (i in 0 until shelves.size) {
+                val s = shelves[i]
+                if (s.regrowProgress < 1f) {
+                    s.regrowProgress = min(1f, s.regrowProgress + dt * 0.42f)
+                }
+                if (s.bonusHeightPx > 0f) {
+                    s.bonusHeightPx = max(0f, s.bonusHeightPx - dt * 0.45f * density)
+                }
+                s.hasSnow = s.regrowProgress > 0.02f
+            }
+            return
+        }
+
         val baseMaxCapPx = config.capMaxHeightDp * density
-        val meltPerSecPx = config.meltSpeed * 0.55f * density
-        val smoothRate = (dt * 6.5f).coerceAtMost(0.32f)
+        val meltPerSecPx = config.meltSpeed * 0.14f * density
+        val smoothRate = (dt * 3.8f).coerceAtMost(0.20f)
 
         for (i in 0 until shelves.size) {
             val s = shelves[i]
@@ -411,7 +455,7 @@ class SnowPhysicsEngine(
             val hm = s.heightMap
             val scratch = s.smoothScratch
             val maxCapForShelf = maxCapPxForType(s.type, baseMaxCapPx)
-            val cornerBins = (s.cornerRadiusPx / s.cellStepPx).coerceIn(1.5f, bins * 0.42f)
+            val cornerBins = (s.cornerRadiusPx / s.cellStepPx).coerceIn(1.5f, bins * 0.44f)
 
             var maxH = 0f
             for (b in 0 until bins) {
@@ -419,45 +463,28 @@ class SnowPhysicsEngine(
                 val leftH = if (b > 0) hm[b - 1] else 0f
                 val rightH = if (b < bins - 1) hm[b + 1] else 0f
 
-                // Neighbor smoothing for natural dome curvature
                 val avgNeighbor = (leftH + rightH) * 0.5f
                 var nextH = cur + (avgNeighbor - cur) * smoothRate
 
-                // Gradual melt
                 if (nextH > 0f && meltPerSecPx > 0f) {
                     nextH -= meltPerSecPx * dt
                 }
 
-                // Rounded corner envelope cap so snow slides naturally off curved icon/card shoulders
                 val localMax = localCornerCapLimit(b, bins, cornerBins, maxCapForShelf)
                 if (nextH > localMax) {
-                    val excess = nextH - localMax
                     nextH = localMax
-                    // Occasionally spawn a gentle sliding flake off rounded shoulders
-                    if ((b <= 2 || b >= bins - 3) && excess > 0.28f * density && nextFloat01() < 0.16f) {
-                        val slideDir = if (b <= 2) -1f else 1f
-                        val spawnX = s.landingLeft + (b + 0.5f) * s.cellStepPx
-                        spawnBurstParticle(
-                            x = spawnX,
-                            y = s.landingY - nextH * 0.5f,
-                            vx = slideDir * (22f + nextFloat01() * 34f) * density,
-                            vy = (18f + nextFloat01() * 28f) * density,
-                            radius = (1.3f + nextFloat01() * 1.1f) * density
-                        )
-                    }
                 }
 
-                if (nextH < 0.08f) nextH = 0f
+                if (nextH < 0.04f) nextH = 0f
                 scratch[b] = nextH
                 if (nextH > maxH) maxH = nextH
             }
 
-            // Copy smoothed buffer back into heightMap
             for (b in 0 until bins) {
                 hm[b] = scratch[b]
             }
             s.peakHeightPx = maxH
-            s.hasSnow = maxH > 0.15f
+            s.hasSnow = maxH > 0.08f
         }
     }
 
@@ -484,7 +511,6 @@ class SnowPhysicsEngine(
                 val targetVx = effectiveWindPxPerSec * layerScale + flutter
                 pVx[i] = pVx[i] + (targetVx - pVx[i]) * (dt * 4.5f).coerceAtMost(1f)
             } else {
-                // Burst/shed particles arc under gravity and wind
                 pVy[i] = (pVy[i] + gravityBurst * dt).coerceAtMost(320f * density)
                 pVx[i] = pVx[i] + (effectiveWindPxPerSec * 0.5f - pVx[i]) * (dt * 2.2f).coerceAtMost(1f)
                 pLife[i] -= dt
@@ -499,14 +525,12 @@ class SnowPhysicsEngine(
             pX[i] = nextX
             pY[i] = nextY
 
-            // Horizontal wrap for ambient flakes
             if (isAmbient) {
                 if (pX[i] < -marginX) pX[i] += viewportW + marginX * 2f
                 else if (pX[i] > viewportW + marginX) pX[i] -= viewportW + marginX * 2f
             }
 
-            // Shelf landing collision (mid and foreground flakes deposit snow; background flakes pass behind visually)
-            if (pVy[i] > 0f && (layer >= 1 || !isAmbient)) {
+            if (config.snowCapsEnabled && pVy[i] > 0f && (layer >= 1 || !isAmbient)) {
                 if (tryLandOnShelf(i, prevY, nextX, nextY, baseMaxCapPx)) {
                     if (isAmbient) {
                         respawnAmbientParticle(i, atTop = true)
@@ -517,7 +541,6 @@ class SnowPhysicsEngine(
                 }
             }
 
-            // Bottom / off-screen exit
             if (nextY > viewportH + 16f * density ||
                 (!isAmbient && (nextX < -marginX * 2f || nextX > viewportW + marginX * 2f))
             ) {
@@ -543,17 +566,25 @@ class SnowPhysicsEngine(
             if (s.visibilityAlpha < 0.45f) continue
             if (x < s.landingLeft || x > s.landingRight) continue
 
+            val maxCapForShelf = maxCapPxForType(s.type, baseMaxCapPx)
+
+            if (config.alwaysOnCaps) {
+                val surfaceY = s.landingY - maxCapForShelf * s.regrowProgress * 0.72f
+                if (prevY <= surfaceY + 4f * density && y >= surfaceY) {
+                    s.bonusHeightPx = min(maxCapForShelf * 0.16f, s.bonusHeightPx + 0.30f * density)
+                    return true
+                }
+                continue
+            }
+
             val bin = ((x - s.landingLeft) / s.cellStepPx).toInt().coerceIn(0, s.binCount - 1)
             val surfaceY = s.landingY - s.heightMap[bin]
 
-            // Check downward crossing onto the snow cap or shelf top edge
             if (prevY <= surfaceY + 3f * density && y >= surfaceY) {
-                val maxCapForShelf = maxCapPxForType(s.type, baseMaxCapPx)
-                val cornerBins = (s.cornerRadiusPx / s.cellStepPx).coerceIn(1.5f, s.binCount * 0.42f)
+                val cornerBins = (s.cornerRadiusPx / s.cellStepPx).coerceIn(1.5f, s.binCount * 0.44f)
                 val localLimit = localCornerCapLimit(bin, s.binCount, cornerBins, maxCapForShelf)
 
-                if (s.heightMap[bin] >= localLimit * 0.96f) {
-                    // Cap is full here: let flake slide gently outward instead of building an unnatural wall
+                if (localLimit <= 0.3f * density || s.heightMap[bin] >= localLimit * 0.96f) {
                     val center = (s.landingLeft + s.landingRight) * 0.5f
                     val push = if (x < center) -1f else 1f
                     pVx[pIndex] += push * (35f * density)
@@ -561,48 +592,115 @@ class SnowPhysicsEngine(
                     return false
                 }
 
-                // Deposit snow mass into hit bin + gentle shoulder spread
-                val mass = (pRadius[pIndex] * 0.62f).coerceIn(0.6f * density, 2.2f * density)
-                val hm = s.heightMap
-                hm[bin] = min(localLimit, hm[bin] + mass)
-                if (bin > 0) {
-                    hm[bin - 1] = min(
-                        localCornerCapLimit(bin - 1, s.binCount, cornerBins, maxCapForShelf),
-                        hm[bin - 1] + mass * 0.36f
-                    )
-                }
-                if (bin < s.binCount - 1) {
-                    hm[bin + 1] = min(
-                        localCornerCapLimit(bin + 1, s.binCount, cornerBins, maxCapForShelf),
-                        hm[bin + 1] + mass * 0.36f
-                    )
-                }
+                val mass = (pRadius[pIndex] * 0.95f).coerceIn(1.0f * density, 3.0f * density)
+                depositBin(s, bin, mass, cornerBins, maxCapForShelf)
+                depositBin(s, bin - 1, mass * 0.65f, cornerBins, maxCapForShelf)
+                depositBin(s, bin + 1, mass * 0.65f, cornerBins, maxCapForShelf)
+                depositBin(s, bin - 2, mass * 0.28f, cornerBins, maxCapForShelf)
+                depositBin(s, bin + 2, mass * 0.28f, cornerBins, maxCapForShelf)
                 s.hasSnow = true
-                if (hm[bin] > s.peakHeightPx) {
-                    s.peakHeightPx = hm[bin]
-                }
                 return true
             }
         }
         return false
     }
 
+    private fun depositBin(
+        s: ShelfRuntime,
+        bin: Int,
+        amount: Float,
+        cornerBins: Float,
+        maxCapForShelf: Float
+    ) {
+        if (bin < 0 || bin >= s.binCount) return
+        val limit = localCornerCapLimit(bin, s.binCount, cornerBins, maxCapForShelf)
+        if (limit <= 0.1f) return
+        val next = min(limit, s.heightMap[bin] + amount)
+        s.heightMap[bin] = next
+        if (next > s.peakHeightPx) {
+            s.peakHeightPx = next
+        }
+    }
+
     private fun drawSnowCaps(canvas: Canvas) {
-        val shadowDropPx = 1.8f * density
-        val baseRimInsetPx = 0.8f * density
+        val shadowDropPx = 1.4f * density
+        val baseRimInsetPx = 0.6f * density
+        val curve = config.capEdgeCurve.coerceIn(0f, 1f)
+        val baseMaxCapPx = config.capMaxHeightDp * density
+        val alwaysOn = config.alwaysOnCaps
 
         for (i in 0 until shelves.size) {
             val s = shelves[i]
-            if (!s.hasSnow || s.visibilityAlpha <= 0.02f) continue
+            if (s.visibilityAlpha <= 0.02f) continue
 
-            val bins = s.binCount
-            if (bins < 3) continue
-            val hm = s.heightMap
-            val step = s.cellStepPx
+            val massAlpha = if (alwaysOn) {
+                s.regrowProgress.coerceIn(0f, 1f)
+            } else {
+                if (!s.hasSnow || s.peakHeightPx <= 0.12f * density) continue
+                (s.peakHeightPx / (2.0f * density)).coerceIn(0f, 1f)
+            }
+            val alphaScale = s.visibilityAlpha * massAlpha
+            if (alphaScale <= 0.02f) continue
+
             val left = s.landingLeft
             val right = s.landingRight
+            val width = s.landingWidth
             val baseY = s.landingY + baseRimInsetPx
-            val cornerR = min(s.cornerRadiusPx, s.landingWidth * 0.42f)
+            val r = min(s.cornerRadiusPx, width * 0.44f)
+
+            // Higher capEdgeCurve wraps snow further around rounded OriginOS squircle corners
+            val edgeInset = (r * (0.48f - 0.44f * curve)).coerceIn(0f, width * 0.30f)
+            val startX = left + edgeInset
+            val endX = right - edgeInset
+            val span = endX - startX
+            if (span < 6f * density) continue
+
+            val maxCapForShelf = maxCapPxForType(s.type, baseMaxCapPx)
+            val taperWidth = (0.26f - 0.08f * curve).coerceIn(0.14f, 0.30f)
+            val bins = s.binCount
+            val hm = s.heightMap
+            val step = s.cellStepPx
+
+            var maxDrawnH = 0f
+            for (k in 0 until CURVE_SAMPLES) {
+                val u = k.toFloat() / (CURVE_SAMPLES - 1).toFloat()
+                val x = startX + u * span
+                val dxEdge = min(x - left, right - x).coerceAtLeast(0f)
+
+                var drop = 0f
+                if (r > 1f && dxEdge < r) {
+                    val norm = (r - dxEdge) / r
+                    val circleDrop = r * (1f - sqrt((1f - norm * norm).coerceAtLeast(0f)))
+                    drop = (circleDrop * (0.10f + 1.15f * curve)).coerceAtMost(r * 0.85f)
+                }
+
+                val edgeDist = min(u, 1f - u)
+                val t = (edgeDist / taperWidth).coerceIn(0f, 1f)
+                val shoulder = sin((t * 1.5707963f).toDouble()).toFloat()
+
+                val h = if (alwaysOn) {
+                    val wave = 0.93f +
+                        0.07f * sin((u * 3.1415927f + s.seedPhase).toDouble()).toFloat() +
+                        0.035f * sin((u * 6.2831853f + s.seedPhase * 1.7f).toDouble()).toFloat()
+                    (maxCapForShelf * wave + s.bonusHeightPx) * shoulder * s.regrowProgress
+                } else {
+                    val fBin = ((x - left) / step) - 0.5f
+                    val i0 = fBin.toInt().coerceIn(0, bins - 1)
+                    val i1 = (i0 + 1).coerceIn(0, bins - 1)
+                    val frac = (fBin - i0).coerceIn(0f, 1f)
+                    val rawH = hm[i0] * (1f - frac) + hm[i1] * frac
+                    rawH * shoulder
+                }
+
+                val botY = baseY + drop
+                sampleX[k] = x
+                sampleBotY[k] = botY
+                sampleH[k] = h
+                sampleTopY[k] = botY - h
+                if (h > maxDrawnH) maxDrawnH = h
+            }
+
+            if (maxDrawnH <= 0.12f * density) continue
 
             val capPath = s.capPath
             val highlightPath = s.highlightPath
@@ -611,45 +709,52 @@ class SnowPhysicsEngine(
             highlightPath.rewind()
             shadowPath.rewind()
 
-            // Start cleanly at left rounded shoulder (guaranteed startX < endX even on narrow shelves)
-            val edgeInset = min(min(cornerR * 0.20f, 3f * density), s.landingWidth * 0.25f)
-            val startX = left + edgeInset
-            val endX = right - edgeInset
-            capPath.moveTo(startX, baseY)
-            highlightPath.moveTo(startX, baseY - hm[0] * 0.7f)
-
-            var prevX = startX
-            var prevTopY = baseY - hm[0]
-            capPath.lineTo(prevX, prevTopY)
-
-            for (b in 0 until bins) {
-                val cx = (left + (b + 0.5f) * step).coerceIn(startX, endX)
-                val h = hm[b]
-                val topY = baseY - h
-                val midX = (prevX + cx) * 0.5f
-                val midY = (prevTopY + topY) * 0.5f
-                capPath.quadTo(prevX, prevTopY, midX, midY)
-                highlightPath.quadTo(prevX, prevTopY + 0.6f * density, midX, midY + 0.6f * density)
-                prevX = cx
-                prevTopY = topY
+            // Top snow contour (left -> right)
+            capPath.moveTo(sampleX[0], sampleBotY[0])
+            for (k in 0 until CURVE_SAMPLES - 1) {
+                val midX = (sampleX[k] + sampleX[k + 1]) * 0.5f
+                val midY = (sampleTopY[k] + sampleTopY[k + 1]) * 0.5f
+                capPath.quadTo(sampleX[k], sampleTopY[k], midX, midY)
             }
+            capPath.lineTo(sampleX[CURVE_SAMPLES - 1], sampleBotY[CURVE_SAMPLES - 1])
 
-            capPath.lineTo(endX, baseY)
-            highlightPath.lineTo(endX, baseY - hm[bins - 1] * 0.5f)
-
-            // Soft bottom edge hugging the icon/card top contour
-            val midBaseX = (startX + endX) * 0.5f
-            capPath.quadTo(midBaseX, baseY + 1.1f * density, startX, baseY)
+            // Bottom contour hugging curved icon edges (right -> left)
+            val rimPad = 0.7f * density
+            for (k in CURVE_SAMPLES - 1 downTo 1) {
+                val midX = (sampleX[k] + sampleX[k - 1]) * 0.5f
+                val midY = (sampleBotY[k] + sampleBotY[k - 1]) * 0.5f + rimPad
+                capPath.quadTo(sampleX[k], sampleBotY[k] + rimPad, midX, midY)
+            }
+            capPath.lineTo(sampleX[0], sampleBotY[0])
             capPath.close()
 
-            // Subtle underside shadow for depth against OriginOS Liquid Glass light cards
+            // Soft top highlight drawn strictly over snowy segments (prevents ghost lines)
+            val hlThresh = 0.75f * density
+            val hlInset = 0.65f * density
+            var inHighlight = false
+            for (k in 1 until CURVE_SAMPLES - 1) {
+                if (sampleH[k] > hlThresh) {
+                    val hx = sampleX[k]
+                    val hy = sampleTopY[k] + hlInset
+                    if (!inHighlight) {
+                        highlightPath.moveTo(hx, hy)
+                        inHighlight = true
+                    } else {
+                        val prevHx = sampleX[k - 1]
+                        val prevHy = sampleTopY[k - 1] + hlInset
+                        highlightPath.quadTo(prevHx, prevHy, (prevHx + hx) * 0.5f, (prevHy + hy) * 0.5f)
+                    }
+                } else {
+                    inHighlight = false
+                }
+            }
+
             shadowPath.set(capPath)
             shadowPath.offset(0f, shadowDropPx)
 
-            val alphaScale = s.visibilityAlpha
-            capShadowPaint.alpha = (46f * alphaScale).toInt().coerceIn(0, 255)
-            capBodyPaint.alpha = (224f * alphaScale).toInt().coerceIn(0, 255)
-            capHighlightPaint.alpha = (242f * alphaScale).toInt().coerceIn(0, 255)
+            capShadowPaint.alpha = (44f * alphaScale).toInt().coerceIn(0, 255)
+            capBodyPaint.alpha = (236f * alphaScale).toInt().coerceIn(0, 255)
+            capHighlightPaint.alpha = (235f * alphaScale).toInt().coerceIn(0, 255)
 
             canvas.drawPath(shadowPath, capShadowPaint)
             canvas.drawPath(capPath, capBodyPaint)
@@ -670,7 +775,6 @@ class SnowPhysicsEngine(
             }
             if (alpha <= 0.02f) continue
 
-            // Soft outer halo for mid/near flakes (Liquid Glass soft bloom without BlurMaskFilter cost)
             if (pLayer[i] >= 1) {
                 flakeHaloPaint.alpha = (alpha * 78f).toInt().coerceIn(0, 255)
                 canvas.drawCircle(x, y, r * 1.9f, flakeHaloPaint)
@@ -711,11 +815,9 @@ class SnowPhysicsEngine(
             canvas.drawRoundRect(s.screenRect, s.cornerRadiusPx * 0.4f, s.cornerRadiusPx * 0.4f, debugBoxFillPaint)
             canvas.drawRoundRect(s.screenRect, s.cornerRadiusPx * 0.4f, s.cornerRadiusPx * 0.4f, debugBoxStrokePaint)
 
-            // Bright horizontal line at the exact computed landing edge
             debugLandingLinePaint.alpha = if (s.suppressed) 90 else 255
             canvas.drawLine(s.landingLeft, s.landingY, s.landingRight, s.landingY, debugLandingLinePaint)
 
-            // Compact tag showing short class name + detected type + Y-offset
             val labelW = debugLabelTextPaint.measureText(s.debugLabel)
             val labelLeft = s.landingLeft.coerceIn(4f * density, (viewportW - labelW - textPadH * 2f).coerceAtLeast(4f * density))
             val labelTop = (s.landingY - textHeight - textPadV * 2f - 2f * density).coerceAtLeast(2f * density)
@@ -736,6 +838,23 @@ class SnowPhysicsEngine(
     }
 
     private fun burstShelf(s: ShelfRuntime, impulseScale: Float) {
+        if (config.alwaysOnCaps) {
+            val count = (s.landingWidth / (8f * density)).toInt().coerceIn(5, 18)
+            val maxCap = maxCapPxForType(s.type, config.capMaxHeightDp * density) * s.regrowProgress
+            for (k in 0 until count) {
+                val u = (k + 0.5f) / count.toFloat()
+                val px = s.landingLeft + u * s.landingWidth
+                val py = s.landingY - maxCap * 0.45f
+                val spreadX = (nextFloat01() - 0.5f) * 150f * density * impulseScale
+                val liftY = -(40f + nextFloat01() * 115f) * density * impulseScale
+                val rad = (1.4f + nextFloat01() * 1.2f) * density
+                spawnBurstParticle(px, py, spreadX + swipeWindPxPerSec * 0.3f, liftY, rad)
+            }
+            s.regrowProgress = 0f
+            s.bonusHeightPx = 0f
+            return
+        }
+
         val bins = s.binCount
         val hm = s.heightMap
         val step = s.cellStepPx
@@ -745,7 +864,6 @@ class SnowPhysicsEngine(
             if (h <= 0.35f) continue
             hm[b] = 0f
 
-            // Spawn proportional puff particles from this bin
             if (b % 2 == 0 || h > 4f * density) {
                 val px = s.landingLeft + (b + 0.5f) * step
                 val py = s.landingY - h * 0.5f
@@ -760,6 +878,25 @@ class SnowPhysicsEngine(
     }
 
     private fun shedShelvesFromWind(ratio: Float, windKickVx: Float) {
+        if (config.alwaysOnCaps) {
+            for (i in 0 until shelves.size) {
+                val s = shelves[i]
+                if (s.visibilityAlpha < 0.4f || s.regrowProgress < 0.4f) continue
+                s.bonusHeightPx = max(0f, s.bonusHeightPx * (1f - ratio))
+                if (nextFloat01() < 0.35f) {
+                    val px = s.landingLeft + nextFloat01() * s.landingWidth
+                    spawnBurstParticle(
+                        x = px,
+                        y = s.landingY - 3f * density,
+                        vx = windKickVx * (0.75f + nextFloat01() * 0.5f),
+                        vy = -(12f + nextFloat01() * 32f) * density,
+                        radius = (1.2f + nextFloat01() * 1.0f) * density
+                    )
+                }
+            }
+            return
+        }
+
         for (i in 0 until shelves.size) {
             val s = shelves[i]
             if (!s.hasSnow || s.visibilityAlpha < 0.4f) continue
@@ -787,7 +924,7 @@ class SnowPhysicsEngine(
                 }
             }
             s.peakHeightPx = maxH
-            s.hasSnow = maxH > 0.15f
+            s.hasSnow = maxH > 0.08f
         }
     }
 
@@ -830,9 +967,9 @@ class SnowPhysicsEngine(
     private fun respawnAmbientParticle(index: Int, atTop: Boolean) {
         val r = nextFloat01()
         val layer = when {
-            r < 0.34f -> 0 // Far background: tiny, gentle, translucent
-            r < 0.76f -> 1 // Mid layer: medium, lands on shelves
-            else -> 2      // Foreground: soft bloom, lands on shelves
+            r < 0.34f -> 0
+            r < 0.76f -> 1
+            else -> 2
         }
         pLayer[index] = layer
         pX[index] = nextFloat01() * viewportW
@@ -877,10 +1014,9 @@ class SnowPhysicsEngine(
         val distFromEdge = min(bin + 0.5f, (totalBins - bin) - 0.5f)
         if (distFromEdge >= cornerBins) return maxCapPx
         val normalized = (distFromEdge / cornerBins).coerceIn(0f, 1f)
-        // Smooth circular shoulder taper so snow hugs OriginOS squircle corners
         val oneMinus = 1f - normalized
         val profile = sqrt((1f - oneMinus * oneMinus).coerceAtLeast(0f))
-        return maxCapPx * (0.14f + 0.86f * profile)
+        return maxCapPx * profile
     }
 
     private fun resampleHeightMap(src: FloatArray, srcCount: Int, dst: FloatArray, dstCount: Int) {
@@ -907,5 +1043,6 @@ class SnowPhysicsEngine(
         private const val MAX_AMBIENT_PARTICLES = 360
         private const val MAX_BURST_PARTICLES = 240
         private const val MAX_PARTICLES = MAX_AMBIENT_PARTICLES + MAX_BURST_PARTICLES
+        private const val CURVE_SAMPLES = 25
     }
 }

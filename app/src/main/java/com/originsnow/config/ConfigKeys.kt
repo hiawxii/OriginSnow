@@ -8,6 +8,9 @@ object ConfigKeys {
     const val PREFS_GROUP = "originsnow_prefs"
 
     const val ENABLED = "enabled"
+    const val SNOW_CAPS_ENABLED = "snow_caps_enabled"
+    const val ALWAYS_ON_CAPS = "always_on_caps"
+    const val CAP_EDGE_CURVE = "cap_edge_curve"
     const val FLAKE_DENSITY = "flake_density"
     const val WIND_STRENGTH = "wind_strength"
     const val CAP_MAX_HEIGHT_DP = "cap_max_height_dp"
@@ -23,7 +26,6 @@ object ConfigKeys {
     const val EXCLUDED_ACTIVITIES = "excluded_activities"
     const val DEBUG_MODE = "debug_mode"
 
-    // Debug / Live control broadcasts sent from Companion App -> com.bbk.launcher2
     const val ACTION_DUMP_VIEW_TREE = "com.originsnow.ACTION_DUMP_VIEW_TREE"
     const val ACTION_REFRESH_SHELVES = "com.originsnow.ACTION_REFRESH_SHELVES"
     const val ACTION_CLEAR_SNOW = "com.originsnow.ACTION_CLEAR_SNOW"

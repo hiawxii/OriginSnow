@@ -9,6 +9,9 @@ data class CustomIncludeRule(
 
 data class SnowConfig(
     val enabled: Boolean = true,
+    val snowCapsEnabled: Boolean = true,
+    val alwaysOnCaps: Boolean = true,
+    val capEdgeCurve: Float = 0.55f,
     val flakeDensity: Int = 120,
     val windStrength: Float = 0.65f,
     val capMaxHeightDp: Float = 11f,
@@ -33,6 +36,9 @@ data class SnowConfig(
             if (prefs == null) return SnowConfig()
             return SnowConfig(
                 enabled = prefs.getBoolean(ConfigKeys.ENABLED, true),
+                snowCapsEnabled = prefs.getBoolean(ConfigKeys.SNOW_CAPS_ENABLED, true),
+                alwaysOnCaps = prefs.getBoolean(ConfigKeys.ALWAYS_ON_CAPS, true),
+                capEdgeCurve = prefs.getFloat(ConfigKeys.CAP_EDGE_CURVE, 0.55f).coerceIn(0f, 1f),
                 flakeDensity = prefs.getInt(ConfigKeys.FLAKE_DENSITY, 120).coerceIn(20, 360),
                 windStrength = prefs.getFloat(ConfigKeys.WIND_STRENGTH, 0.65f).coerceIn(0f, 3.0f),
                 capMaxHeightDp = prefs.getFloat(ConfigKeys.CAP_MAX_HEIGHT_DP, 11f).coerceIn(3f, 28f),
@@ -64,6 +70,9 @@ data class SnowConfig(
         fun writeToPreferences(editor: SharedPreferences.Editor, config: SnowConfig) {
             editor
                 .putBoolean(ConfigKeys.ENABLED, config.enabled)
+                .putBoolean(ConfigKeys.SNOW_CAPS_ENABLED, config.snowCapsEnabled)
+                .putBoolean(ConfigKeys.ALWAYS_ON_CAPS, config.alwaysOnCaps)
+                .putFloat(ConfigKeys.CAP_EDGE_CURVE, config.capEdgeCurve)
                 .putInt(ConfigKeys.FLAKE_DENSITY, config.flakeDensity)
                 .putFloat(ConfigKeys.WIND_STRENGTH, config.windStrength)
                 .putFloat(ConfigKeys.CAP_MAX_HEIGHT_DP, config.capMaxHeightDp)

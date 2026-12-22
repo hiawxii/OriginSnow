@@ -127,7 +127,6 @@ fun SettingsScreen() {
         ) {
             ConnectionStatusCard(state = serviceState)
 
-            // Master Switch & Physics
             SettingsSectionCard(title = "Snow Physics & Visuals") {
                 ToggleSettingRow(
                     title = "Enable Snow",
@@ -138,7 +137,47 @@ fun SettingsScreen() {
                     }
                 )
 
+                ToggleSettingRow(
+                    title = "Snow on Icons & Widgets",
+                    subtitle = "Show or hide snow caps sitting on app icons, folders, and widgets",
+                    checked = config.snowCapsEnabled,
+                    onCheckedChange = { checked ->
+                        XposedServiceRepository.updateConfig { it.copy(snowCapsEnabled = checked) }
+                    }
+                )
+
+                ToggleSettingRow(
+                    title = "Always-On Icon Snow",
+                    subtitle = "Keep steady snow caps always visible on icons (turn off for gradual pile-up)",
+                    checked = config.alwaysOnCaps,
+                    onCheckedChange = { checked ->
+                        XposedServiceRepository.updateConfig { it.copy(alwaysOnCaps = checked) }
+                    }
+                )
+
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+
+                SliderSettingRow(
+                    title = "Icon Edge Curve",
+                    valueText = "${(config.capEdgeCurve * 100f).roundToInt()}%",
+                    value = config.capEdgeCurve,
+                    valueRange = 0f..1.0f,
+                    onValueChange = { raw ->
+                        val stepped = ((raw * 20f).roundToInt() / 20f).coerceIn(0f, 1.0f)
+                        XposedServiceRepository.updateConfig { it.copy(capEdgeCurve = stepped) }
+                    }
+                )
+
+                SliderSettingRow(
+                    title = "Cap Max Height",
+                    valueText = String.format(Locale.US, "%.1f dp", config.capMaxHeightDp),
+                    value = config.capMaxHeightDp,
+                    valueRange = 3f..28f,
+                    onValueChange = { raw ->
+                        val stepped = ((raw * 2f).roundToInt() / 2f).coerceIn(3f, 28f)
+                        XposedServiceRepository.updateConfig { it.copy(capMaxHeightDp = stepped) }
+                    }
+                )
 
                 SliderSettingRow(
                     title = "Flake Density",
@@ -163,17 +202,6 @@ fun SettingsScreen() {
                 )
 
                 SliderSettingRow(
-                    title = "Cap Max Height",
-                    valueText = String.format(Locale.US, "%.1f dp", config.capMaxHeightDp),
-                    value = config.capMaxHeightDp,
-                    valueRange = 3f..28f,
-                    onValueChange = { raw ->
-                        val stepped = ((raw * 2f).roundToInt() / 2f).coerceIn(3f, 28f)
-                        XposedServiceRepository.updateConfig { it.copy(capMaxHeightDp = stepped) }
-                    }
-                )
-
-                SliderSettingRow(
                     title = "Melt Speed",
                     valueText = String.format(Locale.US, "%.2fx", config.meltSpeed),
                     value = config.meltSpeed,
@@ -185,7 +213,6 @@ fun SettingsScreen() {
                 )
             }
 
-            // Performance & Interactivity
             SettingsSectionCard(title = "Performance & Interactivity") {
                 Text(
                     text = "FPS Cap (LTPO Refresh Pacing)",
@@ -242,7 +269,6 @@ fun SettingsScreen() {
                 )
             }
 
-            // OriginOS 7 Shelf Calibration & Filters
             SettingsSectionCard(title = "Shelf Calibration & Filters") {
                 SliderSettingRow(
                     title = "Icon Top Offset",
@@ -321,7 +347,6 @@ fun SettingsScreen() {
                 )
             }
 
-            // Debug Toolkit & Live Controls
             SettingsSectionCard(title = "Debug Toolkit & Launcher Actions") {
                 ToggleSettingRow(
                     title = "Debug Mode Overlay",
