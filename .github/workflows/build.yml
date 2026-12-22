@@ -53,12 +53,18 @@ jobs:
 
       - name: Decode Release Keystore (optional)
         id: keystore
-        if: ${{ secrets.ORIGINSNOW_KEYSTORE_BASE64 != '' && secrets.ORIGINSNOW_KEYSTORE_PASSWORD != '' && secrets.ORIGINSNOW_KEY_ALIAS != '' && secrets.ORIGINSNOW_KEY_PASSWORD != '' }}
         env:
           KEYSTORE_BASE64: ${{ secrets.ORIGINSNOW_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ORIGINSNOW_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ORIGINSNOW_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ORIGINSNOW_KEY_PASSWORD }}
         run: |
-          echo "$KEYSTORE_BASE64" | base64 --decode > "${RUNNER_TEMP}/release.keystore"
-          echo "path=${RUNNER_TEMP}/release.keystore" >> "$GITHUB_OUTPUT"
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > "${RUNNER_TEMP}/release.keystore"
+            echo "path=${RUNNER_TEMP}/release.keystore" >> "$GITHUB_OUTPUT"
+          else
+            echo "Release keystore secrets not set; skipping release build."
+          fi
 
       - name: Build Signed Release APK (optional)
         if: steps.keystore.outputs.path != ''
