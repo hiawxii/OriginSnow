@@ -10,7 +10,6 @@ import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
-import java.lang.reflect.Method
 import java.util.concurrent.atomic.AtomicBoolean
 
 class OriginSnowModule : XposedModule() {
@@ -25,7 +24,7 @@ class OriginSnowModule : XposedModule() {
             Log.i(
                 ConfigKeys.LOG_TAG,
                 "OriginSnow module loaded in process=${param.processName}, " +
-                    "framework=$frameworkName $frameworkVersion (api=$apiVersion)"
+                    "framework=$frameworkName $frameworkVersion"
             )
         } catch (t: Throwable) {
             Log.w(ConfigKeys.LOG_TAG, "Non-fatal error in onModuleLoaded", t)
@@ -47,12 +46,7 @@ class OriginSnowModule : XposedModule() {
             )
 
             val initialConfig = initRemotePreferences()
-            val hookController = LauncherHookController(
-                initialConfig = initialConfig,
-                originInvoker = { method, receiver, args ->
-                    invokeOriginalSafe(method, receiver, args)
-                }
-            )
+            val hookController = LauncherHookController(initialConfig = initialConfig)
             controller = hookController
 
             installActivityLifecycleHooks(param.classLoader, hookController)
@@ -96,7 +90,7 @@ class OriginSnowModule : XposedModule() {
             Activity::class.java
         }
 
-        hookDeclaredMethod(activityClass, "onResume", emptyArray(), "originsnow.activity.onResume") { chain ->
+        hookDeclaredMethod(activityClass, "onResume", emptyArray()) { chain ->
             val result = chain.proceed()
             val activity = chain.thisObject as? Activity
             if (activity != null && isTargetLauncherActivity(activity)) {
@@ -105,7 +99,7 @@ class OriginSnowModule : XposedModule() {
             result
         }
 
-        hookDeclaredMethod(activityClass, "onPause", emptyArray(), "originsnow.activity.onPause") { chain ->
+        hookDeclaredMethod(activityClass, "onPause", emptyArray()) { chain ->
             val activity = chain.thisObject as? Activity
             if (activity != null && isTargetLauncherActivity(activity)) {
                 runSafely("onPause") { hookController.onActivityPaused(activity) }
@@ -116,8 +110,7 @@ class OriginSnowModule : XposedModule() {
         hookDeclaredMethod(
             activityClass,
             "onWindowFocusChanged",
-            arrayOf(Boolean::class.javaPrimitiveType!!),
-            "originsnow.activity.onWindowFocusChanged"
+            arrayOf(Boolean::class.javaPrimitiveType!!)
         ) { chain ->
             val result = chain.proceed()
             val activity = chain.thisObject as? Activity
@@ -130,7 +123,7 @@ class OriginSnowModule : XposedModule() {
             result
         }
 
-        hookDeclaredMethod(activityClass, "onDestroy", emptyArray(), "originsnow.activity.onDestroy") { chain ->
+        hookDeclaredMethod(activityClass, "onDestroy", emptyArray()) { chain ->
             val activity = chain.thisObject as? Activity
             if (activity != null && isTargetLauncherActivity(activity)) {
                 runSafely("onDestroy") { hookController.onActivityDestroyed(activity) }
@@ -152,8 +145,7 @@ class OriginSnowModule : XposedModule() {
         hookDeclaredMethod(
             activityClass,
             "dispatchTouchEvent",
-            arrayOf(MotionEvent::class.java),
-            "originsnow.activity.dispatchTouchEvent"
+            arrayOf(MotionEvent::class.java)
         ) { chain ->
             val activity = chain.thisObject as? Activity
             val event = chain.args.firstOrNull() as? MotionEvent
@@ -171,55 +163,14 @@ class OriginSnowModule : XposedModule() {
         clazz: Class<*>,
         methodName: String,
         paramTypes: Array<Class<*>>,
-        hookId: String,
         interceptor: XposedInterface.Hooker
     ) {
         try {
             val method = clazz.getDeclaredMethod(methodName, *paramTypes)
-            val builder = hook(method)
-            if (apiVersion >= 102) {
-                applyApi102HookId(builder, hookId)
-            }
-            builder.intercept(interceptor)
+            hook(method).intercept(interceptor)
             Log.i(ConfigKeys.LOG_TAG, "Hooked ${clazz.name}#$methodName")
         } catch (t: Throwable) {
             Log.w(ConfigKeys.LOG_TAG, "Failed to hook ${clazz.name}#$methodName", t)
-        }
-    }
-
-    /**
-     * Guards API 102 HookBuilder.setId calls behind apiVersion >= 102 so the module
-     * remains fully compatible with minApiVersion=101 frameworks.
-     */
-    private fun applyApi102HookId(builder: XposedInterface.HookBuilder, hookId: String) {
-        try {
-            val setIdMethod = builder.javaClass.methods.firstOrNull { m ->
-                m.name == "setId" && m.parameterCount == 1
-            }
-            if (setIdMethod != null) {
-                val paramType = setIdMethod.parameterTypes[0]
-                when {
-                    paramType == String::class.java -> setIdMethod.invoke(builder, hookId)
-                    paramType == Int::class.javaPrimitiveType || paramType == Int::class.javaObjectType ->
-                        setIdMethod.invoke(builder, hookId.hashCode())
-                }
-            }
-        } catch (t: Throwable) {
-            Log.w(ConfigKeys.LOG_TAG, "Optional API 102 HookBuilder.setId skipped for $hookId", t)
-        }
-    }
-
-    /**
-     * Safely bypasses hooks when calling an original method via libxposed Invoker.Type.ORIGIN.
-     */
-    private fun invokeOriginalSafe(method: Method, receiver: Any?, args: Array<Any?>): Any? {
-        return try {
-            val invoker = getInvoker(method)
-            invoker.setType(XposedInterface.Invoker.Type.ORIGIN)
-            invoker.invoke(receiver, *args)
-        } catch (t: Throwable) {
-            Log.w(ConfigKeys.LOG_TAG, "Origin invoker fallback failed for ${method.name}", t)
-            null
         }
     }
 

@@ -21,14 +21,11 @@ import com.originsnow.engine.MotionSensorBridge
 import com.originsnow.engine.SnowOverlayView
 import com.originsnow.shelf.ShelfDetector
 import java.lang.ref.WeakReference
-import java.lang.reflect.Method
 import kotlin.math.abs
 import kotlin.math.hypot
 
 class LauncherHookController(
-    initialConfig: SnowConfig,
-    @Suppress("unused")
-    private val originInvoker: (Method, Any?, Array<Any?>) -> Any?
+    initialConfig: SnowConfig
 ) {
     @Volatile
     private var config: SnowConfig = initialConfig
