@@ -163,11 +163,11 @@ class OriginSnowModule : XposedModule() {
         clazz: Class<*>,
         methodName: String,
         paramTypes: Array<Class<*>>,
-        interceptor: XposedInterface.Hooker
+        interceptor: (XposedInterface.Chain) -> Any?
     ) {
         try {
             val method = clazz.getDeclaredMethod(methodName, *paramTypes)
-            hook(method).intercept(interceptor)
+            hook(method).intercept(XposedInterface.Hooker { chain -> interceptor(chain) })
             Log.i(ConfigKeys.LOG_TAG, "Hooked ${clazz.name}#$methodName")
         } catch (t: Throwable) {
             Log.w(ConfigKeys.LOG_TAG, "Failed to hook ${clazz.name}#$methodName", t)
